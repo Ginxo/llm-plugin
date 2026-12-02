@@ -618,10 +618,6 @@ class ArgsTest(unittest.TestCase):
         self.assertIn("almacen", e2e_h4.GROUPS)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # --- alm.2 (versionado) y alm.3 (limpieza si falla a mitad) ---------------------------------------------
 
 
@@ -666,3 +662,7 @@ class MigrateCleanupTest(AlmacenGroupBase):
     def test_nothing_to_clean_when_it_never_migrated(self) -> None:
         insp = self.run_migrate(["otra-org"])
         insp.mcp_migrate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
