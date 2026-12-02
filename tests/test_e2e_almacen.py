@@ -422,6 +422,18 @@ for needle, (out, err, rc) in replies.items():
         with self.assertRaises(e2e_h4.StepError):
             self.inspector.mcp_key_restore()
 
+    def test_local_index_lists_the_files_of_one_tenant(self) -> None:
+        info = {"Config": {"Env": ["BAAS_LOCAL_DIR=/local"]}}
+        self.reply({
+            "inspect cid-mcp-server": (json.dumps([info]), "", 0),
+            "find /local/index": (f"{T}.sqlite\t8192\n{T}.sqlite-wal\t32\nbasura\n", "", 0),
+        })  # fmt: skip
+        self.assertEqual(self.inspector.mcp_local_index(T), [(f"{T}.sqlite", 8192), (f"{T}.sqlite-wal", 32)])
+        find = next(argv for argv, _ in self.runs() if "find" in argv)
+        self.assertEqual(find[-4:], ["-name", f"{T}.sqlite*", "-printf", "%f\t%s\n"])
+        with self.assertRaises(e2e_h4.StepError):
+            self.inspector.mcp_local_index("../x")
+
     def test_capacity_mcp_copies_image_network_environment_and_key(self) -> None:
         info = {"Image": "sha256:mcp", "Config": {"Env": [
             "PATH=/x", "BAAS_S3_BUCKET=baas-dev-mcp", "AWS_SECRET_ACCESS_KEY=secreto",
@@ -454,6 +466,112 @@ for needle, (out, err, rc) in replies.items():
         self.inspector.capacity_mcp_stop()
         self.assertEqual(self.runs()[-1][0], ["rm", "-f", "-v", "f2b-e1-almacen-mcp-abc"])
         self.assertFalse(any(Path(tempfile.gettempdir()).glob("baas-e2e-mcp-*/mcp.env")))
+
+
+# --- 9.8 y 12.5 con el MCP en el Volume o en S3 (dónde guarda una organización) -----------------------------------
+
+
+class FakeTenants:
+    """El cliente S3 de `E2EH4` para 9.1, 9.4 y 9.8: tenants con foto y claves de cada uno, que la prueba cambia."""
+
+    def __init__(self, tenants: set[str], keys: dict[str, list[str]] | None = None) -> None:
+        self.current = set(tenants)
+        self.keys = keys or {}
+
+    def tenants(self) -> set[str]:
+        return set(self.current)
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        return [k for keys in self.keys.values() for k in keys if k.startswith(prefix)]
+
+
+class FakeMcpInspector:
+    """Lo que 9.1, 9.8 y 12.5 preguntan al inspector sobre el MCP."""
+
+    def __init__(self, *, bucket: bool, dirs: list[str], quarantine: list[str] | None = None) -> None:
+        self.bucket, self.dirs, self.quarantine = bucket, dirs, quarantine or []
+
+    def mcp_env(self) -> dict[str, str]:
+        return {"BAAS_S3_BUCKET": "baas-dev-mcp"} if self.bucket else {}
+
+    def mcp_org_dirs(self) -> list[str]:
+        return list(self.dirs)
+
+    def mcp_quarantine(self) -> list[str]:
+        return list(self.quarantine)
+
+
+def log_keys(tenant: str, n: int) -> list[str]:
+    return [f"tenants/{tenant}/{SNAP}", f"tenants/{tenant}/obj/{T}"] + [
+        f"tenants/{tenant}/log/{str(i).zfill(20)}" for i in range(1, n + 1)
+    ]
+
+
+SNAP = "snap/" + "0" * 20
+U = "f" * 32
+
+
+class PlacementTest(unittest.TestCase):
+    def test_locate_volume_s3_and_the_ambiguous_cases(self) -> None:
+        self.assertEqual(alm.locate("acme", ["acme", "otra"], None, set()).backend, "volume")
+        self.assertEqual(alm.locate("acme", ["acme"], {T}, {T, U}).backend, "volume", "el directorio manda")
+        self.assertEqual(alm.locate("acme", [], {T}, {T, U}), alm.Placement("s3", U))
+        with self.assertRaises(e2e_h4.StepError):
+            alm.locate("acme", [], None, set())  # sin directorio y sin bucket
+        with self.assertRaises(e2e_h4.StepError):
+            alm.locate("acme", [], {T}, {T})  # ningún tenant nuevo
+        with self.assertRaises(e2e_h4.StepError):
+            alm.locate("acme", [], set(), {T, U})  # dos: no se sabe cuál es
+
+    def test_tenant_logs_counts_only_diary_entries(self) -> None:
+        s3 = FakeTenants({T}, {T: log_keys(T, 3), U: log_keys(U, 5)})
+        self.assertEqual(alm.tenant_logs(s3, T), 3)  # type: ignore[arg-type]
+        self.assertEqual(alm.tenant_logs(s3, "a" * 32), 0)  # type: ignore[arg-type]
+
+    def e2e(self, insp: FakeMcpInspector, s3: FakeTenants) -> e2e_h4.E2EH4:
+        e2e = e2e_h4.E2EH4(e2e_h4.parse_args(["--inspect", "podman"]), insp, "qwertyuiop")  # type: ignore[arg-type]
+        e2e._s3 = s3  # type: ignore[assignment]
+        return e2e
+
+    def test_with_a_bucket_the_new_tenant_is_found_and_without_it_the_volume(self) -> None:
+        s3 = FakeTenants({T})
+        e2e = self.e2e(FakeMcpInspector(bucket=True, dirs=[]), s3)
+        before = e2e.tenants_if_bucket()
+        self.assertEqual(before, {T})
+        s3.current.add(U)
+        self.assertEqual(e2e.placement("acme", before), alm.Placement("s3", U))
+        e2e = self.e2e(FakeMcpInspector(bucket=False, dirs=["acme"]), s3)
+        self.assertIsNone(e2e.tenants_if_bucket())
+        self.assertEqual(e2e.placement("acme", None).backend, "volume")
+        missing = e2e_h4.E2EH4(e2e_h4.parse_args([]), e2e_h4.MissingInspector("sin motor"), "qwertyuiop")
+        self.assertIsNone(missing.tenants_if_bucket(), "MissingInspector no cuenta como inspector")
+
+    def test_quarantine_in_the_volume_still_needs_the_quarantine_entry(self) -> None:
+        insp = FakeMcpInspector(bucket=True, dirs=[], quarantine=["acme-20261202T120000Z"])
+        e2e = self.e2e(insp, FakeTenants({T}))
+        e2e.org_place = alm.Placement("volume")
+        self.assertEqual(e2e.quarantine_problems(insp, "acme"), [])  # type: ignore[arg-type]
+        insp.quarantine = ["otra-20261202T120000Z"]
+        self.assertTrue(any(".quarantine/" in p for p in e2e.quarantine_problems(insp, "acme")))  # type: ignore[arg-type]
+        insp.dirs = ["acme"]
+        self.assertTrue(any("sigue en su sitio" in p for p in e2e.quarantine_problems(insp, "acme")))  # type: ignore[arg-type]
+
+    def test_quarantine_in_s3_needs_a_new_diary_entry_and_no_volume_directory(self) -> None:
+        s3 = FakeTenants({U}, {U: log_keys(U, 4)})
+        insp = FakeMcpInspector(bucket=True, dirs=[])  # sin nada en .quarantine/: con S3 no se exige
+        e2e = self.e2e(insp, s3)
+        e2e.org_place = alm.Placement("s3", U, logs=4)
+        problems = e2e.quarantine_problems(insp, "acme")  # type: ignore[arg-type]
+        self.assertTrue(any("diario" in p for p in problems), "sin entrada nueva, la baja no se anotó")
+        s3.keys[U] = log_keys(U, 5)
+        self.assertEqual(e2e.quarantine_problems(insp, "acme"), [])  # type: ignore[arg-type]
+        insp.dirs = ["acme"]
+        self.assertTrue(any("sigue en su sitio" in p for p in e2e.quarantine_problems(insp, "acme")))  # type: ignore[arg-type]
+
+    def test_without_knowing_where_it_was_the_quarantine_cannot_pass(self) -> None:
+        insp = FakeMcpInspector(bucket=False, dirs=[], quarantine=["acme-20261202T120000Z"])
+        e2e = self.e2e(insp, FakeTenants(set()))
+        self.assertTrue(e2e.quarantine_problems(insp, "acme"))  # type: ignore[arg-type]
 
 
 class ArgsTest(unittest.TestCase):

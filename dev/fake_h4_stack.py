@@ -1417,6 +1417,10 @@ class FakeInspector:
         with self.state.lock:
             return sorted(self.state.mcp_dirs)
 
+    def mcp_env(self) -> dict[str, str]:
+        """El MCP simulado guarda en el Volume, como antes de la Fase 2: sin `BAAS_S3_BUCKET`."""
+        return {}
+
     def mcp_quarantine(self) -> list[str]:
         with self.state.lock:
             return list(self.state.quarantine)

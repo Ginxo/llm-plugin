@@ -49,6 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -398,6 +399,37 @@ class S3:
     def tenants(self) -> set[str]:
         """Los tenants con foto (`tenants/<t>/snap/`): las organizaciones en S3 (contrato §4)."""
         return {t for key in self.list_keys("tenants/") if "/snap/" in key and (t := tenant_of(key))}
+
+
+# --- dónde guarda el MCP una organización (también para 9.8 y 12.5) -----------------------------------
+
+
+@dataclass
+class Placement:
+    """Dónde guarda el MCP una organización, que decide al usarla por primera vez: en el Volume (`orgs/<slug>`) o en S3,
+    en su tenant (contrato de la Fase 2, §4)."""
+
+    backend: str  # "volume" o "s3"
+    tenant: str = ""
+    logs: int = 0  # entradas del diario del tenant justo antes de la baja (9.4), para ver que la baja se anota (9.8)
+
+
+def locate(slug: str, volume_dirs: Sequence[str], before: set[str] | None, after: set[str]) -> Placement:
+    """En el Volume si `orgs/<slug>` existe; si no, en S3 si desde antes de crearla (`before`, los tenants con foto;
+    `None` si el MCP no tiene bucket) hay **exactamente un** tenant nuevo (`after`). Cualquier otra cosa es un error:
+    sin saber dónde está, no se puede comprobar su baja ni su disco."""
+    if slug in volume_dirs:
+        return Placement("volume")
+    if before is None:
+        raise StepError(f"«{slug}» no tiene directorio en el Volume del MCP y el MCP no tiene bucket")
+    new = sorted(after - before)
+    check(len(new) == 1, f"«{slug}» no está en el Volume y en S3 hay {len(new)} tenant(s) nuevo(s) (se esperaba 1)")
+    return Placement("s3", new[0])
+
+
+def tenant_logs(s3: S3, tenant: str) -> int:
+    """Cuántas entradas tiene el diario de un tenant (`tenants/<t>/log/<n>`)."""
+    return sum(1 for key in s3.list_keys(f"tenants/{tenant}/log/") if key_kind(key) == "log")
 
 
 # --- el grupo -------------------------------------------------------------------------------------

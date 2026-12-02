@@ -86,6 +86,24 @@ class DiskTest(unittest.TestCase):
         self.assertTrue(e2e_uso.disk_problems(expected, {**expected, "files": 4}))
         self.assertTrue(e2e_uso.disk_problems(expected, {"skills": 1000}), "falta una categoría")
 
+    def test_expected_usage_in_s3_is_the_listing_plus_the_local_index(self) -> None:
+        """Fase 2 (12.5 con el MCP en S3): los ficheros de `baas_list_files` con sus categorías y, aparte, los del
+        índice SQLite local del tenant como `index`; nada en `versions` (la lista no trae versiones anteriores)."""
+        t = "0123456789abcdef0123456789abcdef"
+        listed = [
+            ("skills/a/SKILL.md", 10),
+            ("skills/a/scripts/x.py", 20),
+            ("skills/a/e.json", 30),
+            ("knowledge/f/d.md", 40),
+        ]
+        got = e2e_uso.s3_disk_expected(listed, [(f"{t}.sqlite", 4096), (f"{t}.sqlite-wal", 100)])
+        self.assertEqual(
+            got,
+            {"files": 6, "skills": 10, "scripts": 20, "schemas": 30, "knowledge": 40, "versions": 0, "index": 4196},
+        )
+        self.assertEqual(e2e_uso.s3_disk_expected(listed, [])["index"], 0)
+        self.assertEqual(e2e_uso.s3_disk_expected([], []), e2e_uso.disk_expected([]))
+
     def test_snapshot_bytes_read_from_the_api(self) -> None:
         latest = {"files": 2, "total_bytes": 30, "bytes": {"skills": 10, "scripts": 20, "schemas": 0,
                                                             "knowledge": 0, "versions": 0, "index": 0}}  # fmt: skip

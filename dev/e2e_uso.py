@@ -10,7 +10,9 @@ Un paso por criterio de aceptación del diseño (§8) y del contrato (`contrato-
   12.3  una sincronización de paquete (como el plugin: listado, manifiesto y ficheros) cuenta `SYNCED`, no `INVOKED`.
   12.4  una lectura de conocimiento suma a su área y ningún dato (evento de `baas:usage`, filas, API ni logs) lleva la
         ruta ni el nombre del fichero; `baas:usage` no existe en la Redis efímera y sí en la persistente.
-  12.5  la foto de disco coincide con el volumen del MCP (las seis categorías del contrato §4) con margen del 1 %.
+  12.5  la foto de disco coincide con el volumen del MCP (las seis categorías del contrato §4) con margen del 1 %;
+        con el MCP en S3 (Fase 2), con su catálogo (`baas_list_files`) y, aparte, el índice local
+        (`<disco local>/index/<t>.sqlite*`, mayor que 0).
   12.6  permisos (401, 403 del USER, 404 del ORG_ADMIN ajeno), aislamiento entre organizaciones, el PLATFORM_ADMIN lo
         ve todo y su consulta por persona queda en la auditoría (`usage.viewed`).
   12.7  con el consumidor de la webapp y el MCP parados el proxy responde igual y sin tardar más; «datos hasta» se queda
@@ -99,6 +101,18 @@ def disk_expected(files: Iterable[tuple[str, int]]) -> dict[str, int]:
         if category is not None:
             usage["files"] += 1
             usage[category] += size
+    return usage
+
+
+def s3_disk_expected(listed: Iterable[tuple[str, int]], index_files: Iterable[tuple[str, int]]) -> dict[str, int]:
+    """Lo que la foto debería decir de una organización en S3 (Fase 2): sus ficheros vigentes (`baas_list_files`,
+    ruta y tamaño, con las categorías de `disk_category`) y, aparte, los del índice SQLite local
+    (`<disco local>/index/<t>.sqlite*`), que cuentan como `index`. `versions` sale de las rutas de `.versions/`, que
+    `baas_list_files` no lista: es 0 si cada ruta se escribió una vez (12.5)."""
+    usage = disk_expected(listed)
+    for _name, size in index_files:
+        usage["files"] += 1
+        usage["index"] += size
     return usage
 
 
@@ -990,6 +1004,7 @@ class UsoGroup:
     def storage(self) -> str:
         insp = self.inspector()
         skill, area = f"disco-{self.nonce}", f"area-{self.nonce}"
+        tenants = self.e.tenants_if_bucket()  # con el MCP en S3, su tenant será el único nuevo
         with self.org("dk", {self.org_admin: "ORG_ADMIN"}) as org:
             pad = "x" * 4000
             self.write_skill(
@@ -999,17 +1014,30 @@ class UsoGroup:
             )
             self.write_doc(org, f"knowledge/{area}/doc.md", pad * 3)
             written = datetime.now(timezone.utc)
+            place = self.e.placement(org.slug, tenants)
             attempts: list[str] = []
             result: dict[str, Any] = {}
+
+            def expected_now() -> dict[str, int]:
+                """En el Volume, sus ficheros; en S3, el catálogo (`baas_list_files`) y el índice local aparte."""
+                if place.backend == "volume":
+                    return disk_expected(insp.mcp_files(org.slug))
+                with self.mcp(org, self.org_admin) as client:
+                    listed = self.listed_sizes(client)
+                return s3_disk_expected(listed, insp.mcp_local_index(place.tenant))
 
             def compare() -> list[str]:
                 latest = self.report_json("storage", org.slug, self.org_admin, self.today(org)).get("latest")
                 taken = parse_instant((latest or {}).get("taken_at"))
                 if taken is None or taken <= written:
                     return [f"sin foto posterior a las escrituras (latest.taken_at = {(latest or {}).get('taken_at')})"]
-                expected = disk_expected(insp.mcp_files(org.slug))
+                expected = expected_now()
                 got = snapshot_usage(latest)
                 problems = disk_problems(expected, got)
+                if place.backend == "s3" and not (expected["index"] > 0 and (got.get("index") or 0) > 0):
+                    problems.append(
+                        f"index: el índice local mide {expected['index']} B y la foto dice {got.get('index')}"
+                    )
                 kinds = {(i.get("kind"), i.get("name")) for i in (latest or {}).get("items") or []}
                 problems += [f"items sin {k}" for k in (("SKILL", skill), ("AREA", area)) if k not in kinds]
                 if problems:
@@ -1018,14 +1046,32 @@ class UsoGroup:
                 result.update(expected=expected, got=got, taken=latest.get("taken_at"))  # type: ignore[union-attr]
                 return []
 
-            self.wait(compare, self.a.usage_timeout, "la foto de disco no coincide con el volumen del MCP", every=2)
+            self.wait(compare, self.a.usage_timeout, "la foto de disco no coincide con lo que guarda el MCP", every=2)
         exp = result["expected"]
         cats = ", ".join(f"{c} {exp[c]}" for c in CATEGORIES)
         note = f" ({len(attempts)} foto(s) anterior(es) no cuadraban: {attempts[0]})" if attempts else ""
+        source = (
+            "volumen del MCP"
+            if place.backend == "volume"
+            else f"catálogo en S3 (baas_list_files) e índice local del tenant {place.tenant[:8]}…"
+        )
         return (
-            f"foto {result['taken']}: {exp['files']} ficheros, total {disk_total(exp)} B ({cats}) = volumen del MCP "
+            f"foto {result['taken']}: {exp['files']} ficheros, total {disk_total(exp)} B ({cats}) = {source} "
             f"con margen ≤ 1 %; items SKILL {skill} y AREA {area}{note}"
         )
+
+    def listed_sizes(self, client: McpClient) -> list[tuple[str, int]]:
+        """`baas_list_files` entero (todas las páginas): ruta y tamaño de cada fichero vigente."""
+        out: list[tuple[str, int]] = []
+        cursor = None
+        for _ in range(100):
+            args: dict[str, Any] = {"limit": 1000} | ({"cursor": cursor} if cursor else {})
+            page = self.call(client, "baas_list_files", args)
+            out += [(str(f["path"]), int(f["size"])) for f in page.get("files") or []]
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return out
+        raise StepError("baas_list_files no termina (100 páginas)")
 
     # --- 12.6 permisos, aislamiento y auditoría --------------------------------------------------------
     def permissions(self) -> str:

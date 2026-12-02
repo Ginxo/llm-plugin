@@ -749,6 +749,7 @@ class Inspector(Protocol):
     def mcp_key_set(self, value: str | None) -> None: ...
     def mcp_key_restore(self) -> None: ...
     def capacity_mcp_start(self, nonce: str, capacity: int, timeout: float) -> str: ...
+    def mcp_local_index(self, tenant: str) -> list[tuple[str, int]]: ...
     def capacity_mcp_uploads(self) -> list[str]: ...
     def capacity_mcp_stop(self) -> None: ...
 
@@ -837,6 +838,8 @@ _MASTER_KEY_B64 = re.compile(r"^[A-Za-z0-9+/]{43}=$")  # 32 bytes en base64 (con
 _NONCE = re.compile(r"^[a-z]{1,20}$")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 _OWNER = re.compile(r"^[0-9]{1,10}:[0-9]{1,10}$")
+_TENANT = re.compile(r"^[0-9a-f]{32}$")
+_LOCAL_DIR = re.compile(r"^/[A-Za-z0-9._/-]{1,200}$")
 # GET /healthz del MCP desde dentro de su contenedor: el estado (0 si no escucha) y el cuerpo, en JSON
 _HEALTHZ_SCRIPT = """import json, os, urllib.error, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1457,6 +1460,22 @@ class ContainerInspector:
                 files[path[2:]] = digest
         return files
 
+    def mcp_local_index(self, tenant: str) -> list[tuple[str, int]]:
+        """Los ficheros del índice SQLite local de un tenant (`<BAAS_LOCAL_DIR>/index/<t>.sqlite*`): nombre y tamaño."""
+        if not _TENANT.fullmatch(tenant):
+            raise StepError(f"tenant no válido: {tenant!r}")
+        local = self.mcp_env().get("BAAS_LOCAL_DIR") or "/local"
+        if not _LOCAL_DIR.fullmatch(local):
+            raise StepError(f"BAAS_LOCAL_DIR no válido: {local!r}")
+        out = self._exec(MCP_SERVICE, "find", f"{local}/index", "-maxdepth", "1", "-type", "f",
+                         "-name", f"{tenant}.sqlite*", "-printf", "%f\t%s\n")  # fmt: skip
+        files = []
+        for line in out.splitlines():
+            name, _, size = line.partition("\t")
+            if name.startswith(f"{tenant}.sqlite") and size.isdigit():
+                files.append((name, int(size)))
+        return files
+
     def mcp_migrated_dirs(self) -> list[str]:
         out = self._exec(MCP_SERVICE, "ls", "-1A", f"{self.mcp_data_dir}/orgs/.migrated", check_rc=False)
         return self._lines(out)
@@ -1611,7 +1630,7 @@ class MissingInspector:
     ephemeral_scan = ephemeral_delete = ner_control = ner_health = service_health = _fail
     mcp_env = mcp_seed_volume = mcp_volume_remove = mcp_volume_sha256 = mcp_migrated_dirs = mcp_migrate = _fail
     mcp_healthz = mcp_key_check = mcp_key_present = mcp_key_set = mcp_key_restore = _fail
-    capacity_mcp_start = capacity_mcp_uploads = capacity_mcp_stop = _fail
+    capacity_mcp_start = capacity_mcp_uploads = capacity_mcp_stop = mcp_local_index = _fail
 
 
 def build_inspector(args: argparse.Namespace) -> Inspector | None:
@@ -1771,6 +1790,8 @@ class E2EH4:
         self.org_conversations: list[
             str
         ] = []  # las conversaciones de esa organización según el vault (antes de eliminarla)
+        self.org_place: e2e_almacen.Placement | None = None  # dónde la guarda el MCP (9.1; para 9.8)
+        self._s3: e2e_almacen.S3 | None = None
         prefix = f"huerf-{self.nonce}"  # grupo «huérfanos» (11)
         self.orph_slugs = {key: f"{prefix}-{key}" for key in ORPHAN_ORGS}
         self.orph = {label: Person(label, f"{prefix}-{label}@{ORPHAN_DOMAIN}", f"Huerfano {label.upper()} {self.nonce}")
@@ -1786,6 +1807,32 @@ class E2EH4:
 
     def key_of(self, email: str) -> str:
         return self.keys[email]
+
+    # --- dónde guarda el MCP una organización (Fase 2: en el Volume o en S3) ------------------------------------
+    def real_inspector(self) -> Inspector | None:
+        """El inspector si de verdad mira los contenedores (no `MissingInspector`, que falla en cada consulta)."""
+        return None if self.inspector is None or isinstance(self.inspector, MissingInspector) else self.inspector
+
+    def s3(self) -> e2e_almacen.S3:
+        if self._s3 is None:
+            a = self.args
+            self._s3 = e2e_almacen.S3(a.s3_url, a.s3_bucket, a.s3_region, a.s3_access_key, a.s3_secret_key, a.timeout)
+        return self._s3
+
+    def tenants_if_bucket(self) -> set[str] | None:
+        """Los tenants con foto que hay ahora si el MCP tiene bucket (`None` si no): antes de crear una organización,
+        para saber después cuál es el suyo."""
+        insp = self.real_inspector()
+        if insp is None or not insp.mcp_env().get("BAAS_S3_BUCKET"):
+            return None
+        return self.s3().tenants()
+
+    def placement(self, slug: str, before: set[str] | None) -> e2e_almacen.Placement:
+        """Dónde guarda el MCP `slug` (ya usada): Volume u, si tiene bucket, el tenant nuevo desde `before`."""
+        insp = self.real_inspector()
+        assert insp is not None  # solo se llama con inspector
+        after = self.s3().tenants() if before is not None else set()
+        return e2e_almacen.locate(slug, insp.mcp_org_dirs(), before, after)
 
     def send(self, binding: dict[str, Any], email: str, api: str, payload: dict[str, Any]) -> tuple[bytes, Http]:
         headers = {"X-Baas-Api-Key": self.key_of(email)}
@@ -2412,6 +2459,8 @@ class E2EH4:
 
     def create_org(self) -> str:
         a, slug = self.args, self.slug
+        # Con el MCP en S3 (Fase 2), su tenant es el único nuevo con foto: se anotan los de antes de crearla
+        tenants = self.tenants_if_bucket()
         res = self.admin_post("/api/v1/orgs", {"slug": slug, "name": f"E2E eliminar {self.nonce}"})
         check(res.status == 201, f"POST /api/v1/orgs → HTTP {res.status}: {h3.snippet(res.body, 200)}")
         res = self.admin_post(
@@ -2438,9 +2487,17 @@ class E2EH4:
         except Exception as exc:
             raise StepError(f"baas_write_document en «{slug}»: {type(exc).__name__}: {exc}") from None
         check(written.get("path") == doc, f"baas_write_document no devolvió la ruta: {written}")
+        where = ""
+        if self.real_inspector() is not None:
+            self.org_place = self.placement(slug, tenants)
+            where = (
+                " (en el Volume)"
+                if self.org_place.backend == "volume"
+                else f" (en S3, tenant {self.org_place.tenant[:8]}…)"
+            )
         return (
             f"organización «{slug}» con AI-IP, {a.orgadmin_email} como ORG_ADMIN, "
-            "un turno con valores y un documento en el MCP"
+            f"un turno con valores y un documento en el MCP{where}"
         )
 
     def vault_before(self) -> str:
@@ -2530,6 +2587,9 @@ class E2EH4:
 
     def delete_org(self) -> str:
         slug = self.slug
+        place = self.org_place
+        if place is not None and place.backend == "s3":
+            place.logs = e2e_almacen.tenant_logs(self.s3(), place.tenant)  # 9.8: la baja añade una entrada
         res = self.admin_post(f"/api/v1/orgs/{slug}/delete", self.delete_body(reason=REASON, confirm_slug=slug))
         check(res.status == 200, f"POST …/delete → HTTP {res.status}: {h3.snippet(res.body, 200)}")
         propagated = (res.json() or {}).get("propagated")
@@ -2625,7 +2685,15 @@ class E2EH4:
         services = insp.redis_services()
         redis = " y ".join(f"«{s}»" for s in services)
         note = "" if EPHEMERAL in services else f" (la pila no tiene {EPHEMERAL}: solo se miró «{PERSISTENT}»)"
-        return f"vault vacío, sin claves en Redis ({redis}) y el directorio del MCP en cuarentena (.quarantine/){note}"
+        place = self.org_place
+        if place is not None and place.backend == "s3":
+            mcp = (
+                f"la baja anotada en el diario del tenant {place.tenant[:8]}… en S3 (más de {place.logs} entrada(s)) "
+                f"y sin orgs/{self.slug} en el Volume"
+            )
+        else:
+            mcp = "el directorio del MCP en cuarentena (.quarantine/)"
+        return f"vault vacío, sin claves en Redis ({redis}) y {mcp}{note}"
 
     def inside_problems(self, insp: Inspector, slug: str) -> list[str]:
         problems = []
@@ -2640,11 +2708,25 @@ class E2EH4:
         return problems + self.quarantine_problems(insp, slug)
 
     def quarantine_problems(self, insp: Inspector, slug: str) -> list[str]:
+        """La baja en el MCP: sin `orgs/<slug>` y, según dónde la guardaba (9.1), su directorio en `.quarantine/`
+        (Volume) o una entrada más en el diario de su tenant (S3: la baja es un evento `quarantine` del diario,
+        contrato de la Fase 2, §4; el Volume no interviene)."""
+        place = self.org_place
+        if place is None:
+            return ["no se anotó dónde guardaba el MCP la organización (¿falló 9.1?)"]
         problems = []
         if slug in insp.mcp_org_dirs():
             problems.append(f"el directorio del MCP «orgs/{slug}» sigue en su sitio")
-        if not [name for name in insp.mcp_quarantine() if name.startswith(f"{slug}-")]:
-            problems.append(f"no hay ninguna entrada «{slug}-<fecha>» en .quarantine/ del MCP")
+        if place.backend == "volume":
+            if not [name for name in insp.mcp_quarantine() if name.startswith(f"{slug}-")]:
+                problems.append(f"no hay ninguna entrada «{slug}-<fecha>» en .quarantine/ del MCP")
+        else:
+            logs = e2e_almacen.tenant_logs(self.s3(), place.tenant)
+            if logs <= place.logs:
+                problems.append(
+                    f"el diario del tenant {place.tenant[:8]}… sigue con {logs} entrada(s) tras la baja: "
+                    "el MCP no la anotó en S3"
+                )
         return problems
 
     # --- 10: los originales no llegan al disco de Redis (H4-02, la prueba canario) ---------------------------------
