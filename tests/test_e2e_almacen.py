@@ -467,6 +467,30 @@ for needle, (out, err, rc) in replies.items():
         self.assertEqual(self.runs()[-1][0], ["rm", "-f", "-v", "f2b-e1-almacen-mcp-abc"])
         self.assertFalse(any(Path(tempfile.gettempdir()).glob("baas-e2e-mcp-*/mcp.env")))
 
+    def capacity_info(self) -> dict[str, object]:
+        return {"Image": "sha256:mcp", "Config": {"Env": ["BAAS_S3_BUCKET=b"]},
+                "Mounts": [{"Type": "volume", "Name": "f2b-e1_mcp-keys", "Destination": "/run/secrets"}],
+                "NetworkSettings": {"Networks": {"f2b-e1_default": {}}}}  # fmt: skip
+
+    def test_capacity_mcp_is_removed_when_its_start_fails_after_run(self) -> None:
+        info = json.dumps([self.capacity_info()])
+        for port_out in ("", "basura\n"):  # sin puerto publicado (antes IndexError) y puerto no numérico
+            self.log.unlink(missing_ok=True)
+            self.reply({"inspect cid-mcp-server": (info, "", 0), "port ": (port_out, "", 0)})
+            with self.assertRaises(e2e_h4.StepError):
+                self.inspector.capacity_mcp_start("abc", 1 << 26, 0.5)
+            argvs = [argv for argv, _ in self.runs()]
+            self.assertTrue(any(a[0] == "run" for a in argvs))
+            self.assertEqual(argvs[-1], ["rm", "-f", "-v", "f2b-e1-almacen-mcp-abc"], port_out)
+            self.assertIsNone(self.inspector._capacity_name)
+
+    def test_capacity_mcp_is_removed_when_healthz_never_answers(self) -> None:
+        info = json.dumps([self.capacity_info()])
+        self.reply({"inspect cid-mcp-server": (info, "", 0), "port ": ("127.0.0.1:9\n", "", 0)})
+        with self.assertRaises(e2e_h4.StepError):
+            self.inspector.capacity_mcp_start("abc", 1 << 26, 0.5)
+        self.assertEqual(self.runs()[-1][0], ["rm", "-f", "-v", "f2b-e1-almacen-mcp-abc"])
+
 
 # --- 9.8 y 12.5 con el MCP en el Volume o en S3 (dónde guarda una organización) -----------------------------------
 
@@ -546,6 +570,16 @@ class PlacementTest(unittest.TestCase):
         missing = e2e_h4.E2EH4(e2e_h4.parse_args([]), e2e_h4.MissingInspector("sin motor"), "qwertyuiop")
         self.assertIsNone(missing.tenants_if_bucket(), "MissingInspector no cuenta como inspector")
 
+    def test_placement_without_a_real_inspector_is_a_step_error_saying_how_to_continue(self) -> None:
+        missing = e2e_h4.E2EH4(e2e_h4.parse_args([]), e2e_h4.MissingInspector("sin motor"), "qwertyuiop")
+        with self.assertRaises(e2e_h4.StepError) as ctx:
+            missing.placement("acme", None)
+        self.assertIn("--inspect", str(ctx.exception))
+        none = e2e_h4.E2EH4(e2e_h4.parse_args(["--inspect", "none"]), None, "qwertyuiop")
+        with self.assertRaises(e2e_h4.StepError) as ctx:
+            none.placement("acme", None)
+        self.assertIn("--inspect", str(ctx.exception))
+
     def test_quarantine_in_the_volume_still_needs_the_quarantine_entry(self) -> None:
         insp = FakeMcpInspector(bucket=True, dirs=[], quarantine=["acme-20261202T120000Z"])
         e2e = self.e2e(insp, FakeTenants({T}))
@@ -586,3 +620,49 @@ class ArgsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- alm.2 (versionado) y alm.3 (limpieza si falla a mitad) ---------------------------------------------
+
+
+class AlmacenGroupBase(unittest.TestCase):
+    def group(self, s3: object, insp: object) -> alm.AlmacenGroup:
+        g = object.__new__(alm.AlmacenGroup)
+        g.s3 = s3  # type: ignore[assignment]
+        g.inspector = lambda: insp  # type: ignore[method-assign,assignment]
+        g.nonce = "abc123"
+        return g
+
+
+class VersioningTest(AlmacenGroupBase):
+    def test_alm2_fails_when_the_bucket_is_not_versioned(self) -> None:
+        for status in ("Suspended", ""):
+            s3 = mock.Mock()
+            s3.versioning.return_value = status
+            with self.assertRaises(e2e_h4.StepError, msg=status) as ctx:
+                self.group(s3, None)._no_plaintext(mock.Mock())
+            self.assertIn("versionado", str(ctx.exception))
+            self.assertIn("Enabled", str(ctx.exception))
+
+
+class MigrateCleanupTest(AlmacenGroupBase):
+    def run_migrate(self, migrated: list[str]) -> mock.Mock:
+        insp = mock.Mock()
+        insp.mcp_env.return_value = {"BAAS_S3_BUCKET": "b"}
+        insp.mcp_org_dirs.return_value = []
+        insp.mcp_migrated_dirs.return_value = migrated
+        g = self.group(mock.Mock(), insp)
+        org = mock.Mock(slug="alm-abc123-vol")
+        g.admin_org = lambda label: contextlib.nullcontext(org)  # type: ignore[method-assign,assignment]
+        g._migrate = mock.Mock(side_effect=e2e_h4.StepError("falla a mitad"))  # type: ignore[method-assign]
+        with self.assertRaises(e2e_h4.StepError):
+            g.migrate()
+        return insp
+
+    def test_a_failure_after_migrating_runs_cleanup_for_its_own_organization_only(self) -> None:
+        insp = self.run_migrate(["alm-abc123-vol", "otra-org"])
+        insp.mcp_migrate.assert_called_once_with("--cleanup", "alm-abc123-vol")
+
+    def test_nothing_to_clean_when_it_never_migrated(self) -> None:
+        insp = self.run_migrate(["otra-org"])
+        insp.mcp_migrate.assert_not_called()

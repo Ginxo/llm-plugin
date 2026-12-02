@@ -22,7 +22,7 @@ Fase 2 (#67 y #69; contrato `02-arquitectura/contrato-fase-2-almacen.md`). Contr
   alm.4 un MCP aparte (otro contenedor de la misma imagen, red, entorno y clave, con su propio `/data`, un volumen
         anónimo que se borra con él, el disco local dentro y `BAAS_LOCAL_CAPACITY_BYTES` de 64 MiB): una carga de
         60 MiB recibe `STORAGE_FULL` y el plugin muestra el mensaje del contrato (§6); una de 16 MiB empieza; el MCP
-        de la pila acepta la de 60 MiB (control). El MCP de la pila no se toca: los demás grupos no lo notan.
+        de la pila empieza la de 60 MiB (control). El MCP de la pila no se toca: los demás grupos no lo notan.
   alm.5 sin la clave maestra (quitada del volumen `mcp-keys`) y con otra clave, el MCP reiniciado no atiende
         (`/healthz` 503, el plugin recibe `UNAVAILABLE`) y no crea ningún objeto; con la clave (keys-init de la pila,
         en un `finally`) vuelve y lo escrito antes sigue ahí. El host no se toca: la clave de desarrollo de
@@ -683,6 +683,12 @@ class AlmacenGroup(e2e_uso.UsoGroup):
             self.drop_org(org.slug)
 
     def _no_plaintext(self, w: Written) -> str:
+        status = self.s3.versioning()
+        check(
+            status == "Enabled",
+            f"el versionado del bucket está «{status or 'sin activar'}», no Enabled: el contrato lo exige y sin él "
+            "alm.2 solo vería las versiones vigentes",
+        )
         needles = self.needles(w)
         # control en memoria: el buscador ve el texto entero, un fragmento suelto y una ruta; nada en bytes aleatorios
         text = w.doc_v2.encode()
@@ -804,6 +810,11 @@ class AlmacenGroup(e2e_uso.UsoGroup):
             if not created:
                 with contextlib.suppress(Exception):
                     insp.mcp_volume_remove(slug)
+            # Si falló entre `migrate` y `--cleanup`, `orgs/.migrated/<slug>` (solo el de esta prueba) quedaría en el
+            # Volume; que esté ahí significa que la organización ya está en S3.
+            with contextlib.suppress(Exception):
+                if slug in insp.mcp_migrated_dirs():
+                    insp.mcp_migrate("--cleanup", slug)
 
     def _migrate(self, insp: Any, org: e2e_uso.UsoOrg, tenants0: set[str]) -> str:
         n, slug = self.nonce, org.slug
@@ -967,7 +978,7 @@ class AlmacenGroup(e2e_uso.UsoGroup):
             f"BAAS_LOCAL_CAPACITY_BYTES={CAPACITY}) sirviendo «{org.slug}» desde S3: una carga de {FITS // MIB} MiB "
             f"empieza y la de {TOO_BIG // MIB} MiB (transfer.upload del plugin) recibe STORAGE_FULL sin dejar ninguna "
             f"carga en su disco local; el plugin muestra:\n{shown}\n"
-            f"control: el MCP de la pila (disco sin acotar) acepta la misma carga de {TOO_BIG // MIB} MiB"
+            f"control: el MCP de la pila (disco sin acotar) empieza la misma carga de {TOO_BIG // MIB} MiB"
         )
 
     # --- alm.5 sin la clave maestra no arranca; con ella vuelve con todo -----------------------------------

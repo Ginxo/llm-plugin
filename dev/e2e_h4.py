@@ -1571,33 +1571,39 @@ class ContainerInspector:
         name = f"{self.project}-almacen-mcp-{nonce}"
         self._complete(["rm", "-f", "-v", name])
         self._capacity_name = name
-        with tempfile.TemporaryDirectory(prefix="baas-e2e-mcp-") as tmp:
-            env_file = Path(tmp) / "mcp.env"
-            env_file.touch(mode=0o600)
-            env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-            self._run(["run", "-d", "--name", name, "--network", networks[0], "--env-file", str(env_file),
-                       "-v", self.mcp_data_dir, "-v", f"{keys}:{MCP_KEY_DIR}:ro",
-                       "-p", f"127.0.0.1::{MCP_PORT}", "--no-healthcheck",
-                       "--entrypoint", "sh", image, "-c", _CAPACITY_ENTRY], timeout=SERVICE_TIMEOUT)  # fmt: skip
-        port = self._run(["port", name, f"{MCP_PORT}/tcp"]).strip().splitlines()[0].rsplit(":", 1)[-1]
-        if not port.isdigit():
-            raise StepError(f"el MCP aparte no publica su puerto: {port!r}")
-        url = f"http://127.0.0.1:{port}"
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        deadline, last = time.monotonic() + timeout, ""
-        while time.monotonic() < deadline:
-            try:
-                with opener.open(f"{url}/healthz", timeout=5) as res:
-                    if res.status == 200:
-                        return url
-                    last = f"HTTP {res.status}"
-            except urllib.error.HTTPError as exc:
-                last = f"HTTP {exc.code}"
-            except OSError as exc:
-                last = type(exc).__name__
-            time.sleep(1)
-        logs = self._complete(["logs", "--tail", "20", name]).stdout
-        raise StepError(f"el MCP aparte no responde /healthz en {timeout:g} s ({last}):\n{logs[-1500:]}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="baas-e2e-mcp-") as tmp:
+                env_file = Path(tmp) / "mcp.env"
+                env_file.touch(mode=0o600)
+                env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
+                self._run(["run", "-d", "--name", name, "--network", networks[0], "--env-file", str(env_file),
+                           "-v", self.mcp_data_dir, "-v", f"{keys}:{MCP_KEY_DIR}:ro",
+                           "-p", f"127.0.0.1::{MCP_PORT}", "--no-healthcheck",
+                           "--entrypoint", "sh", image, "-c", _CAPACITY_ENTRY], timeout=SERVICE_TIMEOUT)  # fmt: skip
+            lines = self._run(["port", name, f"{MCP_PORT}/tcp"]).strip().splitlines()
+            port = lines[0].rsplit(":", 1)[-1] if lines else ""
+            if not port.isdigit():
+                raise StepError(f"el MCP aparte no publica su puerto: {port!r}")
+            url = f"http://127.0.0.1:{port}"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            deadline, last = time.monotonic() + timeout, ""
+            while time.monotonic() < deadline:
+                try:
+                    with opener.open(f"{url}/healthz", timeout=5) as res:
+                        if res.status == 200:
+                            return url
+                        last = f"HTTP {res.status}"
+                except urllib.error.HTTPError as exc:
+                    last = f"HTTP {exc.code}"
+                except OSError as exc:
+                    last = type(exc).__name__
+                time.sleep(1)
+            logs = self._complete(["logs", "--tail", "20", name]).stdout
+            raise StepError(f"el MCP aparte no responde /healthz en {timeout:g} s ({last}):\n{logs[-1500:]}")
+        except BaseException:
+            self._complete(["rm", "-f", "-v", name])  # no dejar el contenedor vivo si el arranque falla
+            self._capacity_name = None
+            raise
 
     def capacity_mcp_uploads(self) -> list[str]:
         """Los ficheros de `uploads/` del disco local del MCP aparte (las cargas que dejó)."""
@@ -1830,7 +1836,10 @@ class E2EH4:
     def placement(self, slug: str, before: set[str] | None) -> e2e_almacen.Placement:
         """Dónde guarda el MCP `slug` (ya usada): Volume u, si tiene bucket, el tenant nuevo desde `before`."""
         insp = self.real_inspector()
-        assert insp is not None  # solo se llama con inspector
+        if insp is None:
+            if self.inspector is not None:
+                self.inspector.mcp_org_dirs()  # MissingInspector: el StepError con «Usa --inspect…»
+            raise StepError("dónde guarda el MCP la organización necesita el inspector: usa --inspect podman|docker")
         after = self.s3().tenants() if before is not None else set()
         return e2e_almacen.locate(slug, insp.mcp_org_dirs(), before, after)
 

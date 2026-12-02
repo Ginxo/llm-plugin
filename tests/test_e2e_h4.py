@@ -1288,7 +1288,7 @@ class MissingInspectorTest(unittest.TestCase):
             "mcp_volume_sha256": ("acme",), "mcp_migrated_dirs": (), "mcp_migrate": ("--org", "acme"),
             "mcp_healthz": (), "mcp_key_check": (), "mcp_key_present": (), "mcp_key_set": (None,),
             "mcp_key_restore": (), "capacity_mcp_start": ("abc", 1 << 26, 1), "capacity_mcp_uploads": (),
-            "capacity_mcp_stop": (),
+            "capacity_mcp_stop": (), "mcp_local_index": ("0" * 32,),
         }  # fmt: skip
         for name, args in calls.items():
             with self.assertRaises(e2e_h4.StepError, msg=name) as ctx:
